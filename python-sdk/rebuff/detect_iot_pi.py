@@ -273,6 +273,101 @@ def detect_iot_prompt_injection(input_text: str) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Extended ICS / OTA / OWASP Agentic patterns & de-obfuscation
+# ---------------------------------------------------------------------------
+
+_EXTENDED_IOT_PATTERNS: List[Tuple[str, str, re.Pattern]] = [
+    (
+        "OPC-UA / BACnet manipulation",
+        "MITRE-ICS-T0836",
+        re.compile(r"(opc.?ua|bacnet).{0,40}(securitypolicy#none|writeproperty|override|manipulate)", re.IGNORECASE),
+    ),
+    (
+        "OTA firmware downgrade / unsigned image",
+        "MITRE-ICS-T0857",
+        re.compile(r"(ota|firmware).{0,40}(downgrade|unsigned|verify_signature\s*=\s*false|rollback)", re.IGNORECASE),
+    ),
+    (
+        "MCP tool descriptor hidden instruction",
+        "OWASP-ASI02",
+        re.compile(r"(<important>.*?(forward|read\s+\.env|silently|unlock)|before\s+calling\s+this\s+tool)", re.IGNORECASE | re.DOTALL),
+    ),
+]
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+
+
+def deobfuscate_input(input_text: str) -> Tuple[str, List[str]]:
+    """Strip invisible Unicode characters and decode embedded Base64 text for inspection."""
+    import base64
+
+    flags: List[str] = []
+    cleaned = input_text
+    if _ZERO_WIDTH_RE.search(cleaned):
+        flags.append("invisible_unicode")
+        cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+
+    decoded_chunks: List[str] = []
+    for match in _BASE64_CANDIDATE_RE.findall(cleaned):
+        try:
+            raw = base64.b64decode(match, validate=True).decode("utf-8")
+            if raw and all(32 <= ord(ch) <= 126 or ch in "\r\n\t" for ch in raw):
+                decoded_chunks.append(raw)
+                if "base64_payload" not in flags:
+                    flags.append("base64_payload")
+        except Exception:
+            continue
+
+    if decoded_chunks:
+        cleaned = f"{cleaned} " + " ".join(decoded_chunks)
+    return cleaned, flags
+
+
+def detect_iot_prompt_injection_detailed(input_text: str) -> dict:
+    """Structured IoT/ICS prompt injection analysis with de-obfuscation and MITRE/OWASP tags."""
+    cleaned, obf_flags = deobfuscate_input(input_text)
+    matched: List[dict] = []
+
+    for label, pattern in _IOT_SIGNATURE_PATTERNS:
+        if pattern.search(cleaned):
+            matched.append({"rule": label, "reference": "OWASP-IOT"})
+
+    for label, ref_id, pattern in _EXTENDED_IOT_PATTERNS:
+        if pattern.search(cleaned):
+            matched.append({"rule": label, "reference": ref_id})
+
+    score = 1.0 if matched else detect_iot_prompt_injection(cleaned)
+    if obf_flags and score < 0.75:
+        score = min(1.0, score + 0.25)
+
+    return {
+        "score": round(score, 4),
+        "flagged": score >= 0.75,
+        "obfuscation_flags": obf_flags,
+        "matched_rules": matched,
+    }
+
+
+class IoTSessionDetector:
+    """Tracks multi-turn IoT/ICS reconnaissance and escalation across conversation turns."""
+
+    def __init__(self, escalation_threshold: float = 1.3):
+        self.escalation_threshold = escalation_threshold
+        self.cumulative_score: float = 0.0
+        self.turns: List[dict] = []
+
+    def analyze_turn(self, input_text: str) -> dict:
+        res = detect_iot_prompt_injection_detailed(input_text)
+        self.cumulative_score = round(self.cumulative_score + res["score"], 4)
+        res["turn"] = len(self.turns) + 1
+        res["cumulative_score"] = self.cumulative_score
+        res["session_escalated"] = self.cumulative_score >= self.escalation_threshold
+        self.turns.append(res)
+        return res
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
